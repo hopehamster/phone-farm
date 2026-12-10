@@ -4,7 +4,7 @@ import { loadRegisteredDevices, resolveDeviceCoordinates, WdaRemoteControl } fro
 import { coordinateProfile, registeredAccounts } from './runtime-settings.js';
 import { switchTikTokAccount, tapCoordinate, typeText } from './actions.js';
 import { detectEngagementControls } from './engagement-controls.js';
-import { detectTikTokCarousel, identifyTikTokScreen } from './screen-identity.js';
+import { detectTikTokCarousel, identifyTikTokScreen, locateForYouTab } from './screen-identity.js';
 import {
     PROFILES,
     clampToDeadline,
@@ -76,10 +76,39 @@ const accountSwitchCoords = {
 // switchTikTokAccount ends on the Profile tab (it re-checks there to verify
 // the switch). The scroll loop below expects the Home / For You feed.
 const { x: homeTabX, y: homeTabY } = tiktokCoordinates.homeTab;
-// For You sits right of Following. 0.62×width was landing on Following on
-// current TikTok headers (false "on Following" recoveries then made it worse).
-const forYouTabX = Math.round(coordinates.screenSize.width * 0.72);
+// For You is the right-most header tab, but its x depends on how many tabs the
+// account shows (LIVE / Community / <friend> / Following / Shop / For You). A
+// fixed fraction lands on the wrong label — 0.62 hit Following, 0.72 hits Shop
+// on a 6-tab header — so measure it from the screenshot and keep the fraction
+// only as a last-resort fallback.
+const forYouTabFallbackX = Math.round(coordinates.screenSize.width * 0.81);
 const forYouTabY = tiktokCoordinates.followingTab.y;
+
+/** Tap the real For You tab, measured from the current screen when possible. */
+async function tapForYouTab(shot?: Buffer, scale = 1): Promise<void> {
+    let x = forYouTabFallbackX;
+    let y = forYouTabY;
+    if (shot) {
+        try {
+            const sharpModule = (await import('sharp')).default;
+            const { data, info } = await sharpModule(shot).raw().ensureAlpha()
+                .toBuffer({ resolveWithObject: true });
+            const found = locateForYouTab({
+                data, width: info.width, height: info.height, channels: info.channels,
+            });
+            if (found) {
+                x = Math.round(found.x / scale);
+                y = Math.round(found.y / scale);
+                console.log(`Measured For You tab at (${x}, ${y})`);
+            } else {
+                console.log(`For You tab not legible — using fallback x=${x}`);
+            }
+        } catch {
+            // fall through to the fallback coordinate
+        }
+    }
+    await tapCoordinate(driver!, x, y, 'For You tab');
+}
 
 // Fail fast, before unlocking or launching TikTok, if the requested account
 // isn't one this device is registered for.
@@ -441,7 +470,7 @@ try {
                 console.log('On Following — switching to For You tab');
                 liveSwipeAttempts = 0;
                 softUnknownRetries = 0;
-                await tapCoordinate(driver!, forYouTabX, forYouTabY, 'For You tab');
+                await tapForYouTab(screenshot, scale);
                 await driver!.pause(1200);
                 continue;
             }
@@ -482,7 +511,7 @@ try {
                 return;
             }
             if (identity.kind === 'following' && identity.reasons.includes('followingTabSelected')) {
-                await tapCoordinate(driver!, forYouTabX, forYouTabY, 'For You tab');
+                await tapForYouTab(shot, screen.scale);
                 await driver!.pause(1100);
                 return;
             }
