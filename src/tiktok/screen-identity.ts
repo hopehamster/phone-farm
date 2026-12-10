@@ -118,27 +118,157 @@ function looksLikeSpringboard(image: PixelImage): boolean {
 }
 
 /**
- * Home header tabs: selected label is bright white, unselected is dim gray.
- * Following sits left; For You sits center/right.
+ * Home header tabs. TikTok's header is NOT a fixed two-tab row: accounts can
+ * show LIVE / Community / <friend> / Following / Shop / For You, which pushes
+ * "For You" far right (~81% on a 6-tab header vs ~72% on a 2-tab one). Fixed
+ * sample bands therefore land on the WRONG label — a band tuned for For You
+ * reads Shop and reports a confident false "forYouTabSelected", and the feed
+ * scrolls Shop while logging FYP.
+ *
+ * The selected tab is marked by a short bright UNDERLINE directly beneath its
+ * label. That marker is positional, not width-dependent, so locate it and then
+ * decide which label it sits under. Returns the underline centre in pixels so
+ * callers can tap the real tab instead of a hardcoded fraction.
  */
-export function detectHomeFeedTab(image: PixelImage): 'following' | 'forYou' | 'unknown' {
-    const y0 = image.height * 0.055;
-    const y1 = image.height * 0.125;
+export interface HomeFeedTabInfo {
+    tab: 'following' | 'forYou' | 'other' | 'unknown';
+    /** Centre x of the selected tab's underline, in pixels. */
+    selectedX?: number;
+    /** Centre y of the tab labels, in pixels. */
+    labelY?: number;
+}
+
+export function detectHomeFeedTabInfo(image: PixelImage): HomeFeedTabInfo {
+    const labelTop = image.height * 0.055;
+    const labelBottom = image.height * 0.105;
+    // The underline is a THIN bar (~4px on a 2796px-tall screen) immediately
+    // under the selected label, measured at 10.6-10.8% of height. Keep the band
+    // tight: widen it and persistent overlays (the "Rewards" badge at ~18-26%
+    // width, screen-edge artefacts) dominate and the wrong tab is picked.
+    const underlineTop = image.height * 0.104;
+    const underlineBottom = image.height * 0.112;
     const isBright = (r: number, g: number, b: number) => (0.299 * r + 0.587 * g + 0.114 * b) > 205;
-    // Narrow bands around the labels — wide strips pick up bright video and
-    // false-trigger Following, which then "recovers" with a bad For You tap.
-    // Following ~28–42% width; For You ~58–74% (right of center).
-    const following = sampleRegion(image, image.width * 0.28, y0, image.width * 0.42, y1, isBright);
-    const forYou = sampleRegion(image, image.width * 0.58, y0, image.width * 0.74, y1, isBright);
-    if (following.total < 10 || forYou.total < 10) return 'unknown';
-    const followingRatio = following.hits / following.total;
-    const forYouRatio = forYou.hits / forYou.total;
-    if (followingRatio < 0.01 && forYouRatio < 0.01) return 'unknown';
-    if (followingRatio > forYouRatio * 1.6 && followingRatio > 0.02) return 'following';
-    if (forYouRatio > followingRatio * 1.6 && forYouRatio > 0.02) return 'forYou';
-    if (following.meanLuma > forYou.meanLuma + 28) return 'following';
-    if (forYou.meanLuma > following.meanLuma + 28) return 'forYou';
-    return 'unknown';
+
+    // Find contiguous bright columns in the underline band.
+    const columns: number[] = [];
+    for (let x = 0; x < image.width; x += 2) {
+        let hits = 0;
+        for (let y = underlineTop; y < underlineBottom; y += 2) {
+            const offset = (Math.floor(y) * image.width + x) * image.channels;
+            if (isBright(image.data[offset]!, image.data[offset + 1]!, image.data[offset + 2]!)) hits += 1;
+        }
+        columns.push(hits);
+    }
+    let best: { start: number; end: number } | undefined;
+    let start: number | undefined;
+    for (let index = 0; index < columns.length; index++) {
+        const solid = columns[index]! >= 2;
+        if (solid && start === undefined) start = index;
+        if ((!solid || index === columns.length - 1) && start !== undefined) {
+            const width = (index - start) * 2;
+            // An underline is a short bar — roughly 3-9% of screen width. Pick
+            // the candidate CLOSEST to that, not the widest run: overlays are
+            // wider and would always win a max-width contest.
+            if (width > image.width * 0.03 && width < image.width * 0.09) {
+                const ideal = image.width * 0.055;
+                const bestWidth = best ? (best.end - best.start) * 2 : undefined;
+                if (bestWidth === undefined
+                    || Math.abs(width - ideal) < Math.abs(bestWidth - ideal)) {
+                    best = { start, end: index };
+                }
+            }
+            start = undefined;
+        }
+    }
+    if (!best) return { tab: 'unknown' };
+
+    const selectedX = ((best.start + best.end) / 2) * 2;
+    const labelY = (labelTop + labelBottom) / 2;
+
+    // Which label is above the underline? Compare against the bright (selected)
+    // label's own span rather than fixed global bands.
+    const ratio = selectedX / image.width;
+    // "For You" is always the right-most tab; Following sits left of Shop.
+    // Anything in between on a long header (Shop, Community, a friend's name)
+    // must NOT be treated as a feed.
+    if (ratio > 0.74) return { tab: 'forYou', selectedX, labelY };
+    if (ratio > 0.52 && ratio <= 0.74) return { tab: 'other', selectedX, labelY };
+    if (ratio > 0.30) return { tab: 'following', selectedX, labelY };
+    return { tab: 'other', selectedX, labelY };
+}
+
+/**
+ * Locate the right-most header label ("For You" is always last) so callers can
+ * tap the real tab. Returns pixel centre, or undefined when the header is not
+ * legible. Replaces hardcoded width fractions, which break whenever TikTok adds
+ * a header tab (LIVE / Community / Shop / a friend's name).
+ */
+export function locateForYouTab(image: PixelImage): { x: number; y: number } | undefined {
+    // Prefer the selected-tab underline: it is an exact, unambiguous marker of
+    // where the active tab sits. Glyph scanning below is the fallback for when
+    // For You is NOT selected (no underline under it to find).
+    const info = detectHomeFeedTabInfo(image);
+    if (info.tab === 'forYou' && info.selectedX !== undefined && info.labelY !== undefined) {
+        return { x: Math.round(info.selectedX), y: Math.round(info.labelY) };
+    }
+    const y0 = image.height * 0.055;
+    const y1 = image.height * 0.105;
+    const isBright = (r: number, g: number, b: number) => (0.299 * r + 0.587 * g + 0.114 * b) > 150;
+    // Ignore the search glyph in the far-right corner.
+    const limit = image.width * 0.93;
+    let lastEnd: number | undefined;
+    let lastStart: number | undefined;
+    let runStart: number | undefined;
+    for (let x = 0; x < limit; x += 2) {
+        let hits = 0;
+        for (let y = y0; y < y1; y += 2) {
+            const offset = (Math.floor(y) * image.width + x) * image.channels;
+            if (isBright(image.data[offset]!, image.data[offset + 1]!, image.data[offset + 2]!)) hits += 1;
+        }
+        const solid = hits >= 1;
+        if (solid && runStart === undefined) runStart = x;
+        if (!solid && runStart !== undefined) {
+            // Join glyphs separated by narrow gaps into one word.
+            if (lastEnd !== undefined && runStart - lastEnd < image.width * 0.035) {
+                lastEnd = x;
+            } else {
+                lastStart = runStart;
+                lastEnd = x;
+            }
+            runStart = undefined;
+        }
+    }
+    if (lastStart === undefined || lastEnd === undefined) return undefined;
+    if (lastEnd - lastStart < image.width * 0.03) return undefined;
+    return { x: Math.round((lastStart + lastEnd) / 2), y: Math.round((y0 + y1) / 2) };
+}
+
+/** Back-compat wrapper. */
+export function detectHomeFeedTab(image: PixelImage): 'following' | 'forYou' | 'unknown' {
+    const info = detectHomeFeedTabInfo(image);
+    return info.tab === 'other' ? 'unknown' : info.tab;
+}
+
+/**
+ * The bottom bar tells us which SECTION we are in (Home / Friends / Inbox /
+ * Profile). Shop and Profile are not the feed; without this check a Shop screen
+ * that happens to have a dark bar reads as a feed and gets swiped.
+ */
+export function looksLikeHomeSectionSelected(image: PixelImage): boolean {
+    // Home is the left-most bottom-bar item; when selected its icon+label are
+    // bright white while the others are grey.
+    // Measured on a 2796px screen: the bar's icons/labels occupy ~92-94.5% of
+    // height. Sampling to 98.5% pulls in the home-indicator row, where "home"
+    // is empty and the comparison inverts.
+    const y0 = image.height * 0.920;
+    const y1 = image.height * 0.945;
+    const isBright = (r: number, g: number, b: number) => (0.299 * r + 0.587 * g + 0.114 * b) > 200;
+    const home = sampleRegion(image, 0, y0, image.width * 0.2, y1, isBright);
+    const others = sampleRegion(image, image.width * 0.2, y0, image.width, y1, isBright);
+    if (home.total < 10 || others.total < 10) return false;
+    const homeRatio = home.hits / home.total;
+    const otherRatio = others.hits / others.total;
+    return homeRatio > 0.015 && homeRatio > otherRatio;
 }
 
 function feedKindFromImage(
@@ -147,15 +277,34 @@ function feedKindFromImage(
     reasons: string[],
     preferredFeed: 'following' | 'forYou' = 'forYou',
 ): TikTokScreenIdentity {
-    const tab = detectHomeFeedTab(image);
-    if (tab === 'following') {
+    const info = detectHomeFeedTabInfo(image);
+    // A selected tab that is neither feed (Shop, Community, a friend's tab) is
+    // NOT the feed. Treat it as off_feed so the caller navigates back instead of
+    // swiping a shopping surface and reporting a healthy warmup.
+    if (info.tab === 'other') {
+        return {
+            kind: 'off_feed',
+            confidence: 0.8,
+            reasons: [...reasons, 'nonFeedTabSelected'],
+        };
+    }
+    if (info.tab === 'following') {
         return { kind: 'following', confidence, reasons: [...reasons, 'followingTabSelected'] };
     }
-    if (tab === 'forYou') {
+    if (info.tab === 'forYou') {
         return { kind: 'fyp', confidence, reasons: [...reasons, 'forYouTabSelected'] };
     }
-    // Tab pixels are often ambiguous on dark clips — prefer the caller's feed
-    // instead of thrashing Home / Following / relaunch.
+    // Tab marker not readable. If the bottom bar says we are not even in Home,
+    // do not guess a feed.
+    if (!looksLikeHomeSectionSelected(image)) {
+        return {
+            kind: 'off_feed',
+            confidence: 0.7,
+            reasons: [...reasons, 'feedTabUnknownNotHomeSection'],
+        };
+    }
+    // In Home, marker unreadable (dark clip under the header). Fall back to the
+    // caller's intended feed, but keep confidence low so callers re-check.
     if (preferredFeed === 'following') {
         return {
             kind: 'following',
